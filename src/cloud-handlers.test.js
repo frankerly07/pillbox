@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { acceptInvite, commitDose, createInvite, createMemoryDb, planDoseCommit, previewInvite, revokeCaregiver } from "./cloud-handlers.js";
+import { acceptInvite, commitDose, createInvite, createMemoryDb, planDoseCommit, planSupplyRevision, previewInvite, reviseSupply, revokeCaregiver } from "./cloud-handlers.js";
 import { normalizeMed } from "./model.js";
 import { INVITE_MAX_FAILURES } from "./access.js";
 
@@ -124,5 +124,78 @@ describe("dose handler races", () => {
     const replay = await commitDose(db, { actor: owner, pid: "pat", cmd: cmd("op"), now: NOW });
     expect(replay.code).toBe("replay");
     expect(db.state.patients.pat.meds[0].stock).toBe(9);
+  });
+});
+
+function supplyPatient() {
+  const patients = seed().patients;
+  patients.pat.meds[0].stock = 12;
+  patients.pat.stockLog = [
+    { id: "s", medId: "a", delta: 10, after: 10, at: "2026-01-01T15:00:00.000Z", reason: "start", by: "patient", byName: "Ada", note: "" },
+    { id: "r", medId: "a", delta: 2, after: 12, at: "2026-01-02T15:00:00.000Z", reason: "refill", note: "old", by: "patient", byName: "Ada" },
+    { id: "c", medId: "a", delta: -1, after: 11, at: "2026-01-03T15:00:00.000Z", reason: "adjust", note: "", by: "patient", byName: "Ada" },
+  ];
+  patients.pat.meds[0].stock = 11;
+  return { patients };
+}
+const supplyEdit = (extra = {}) => ({
+  opId: "sup-1", kind: "edit", medId: "a", entryId: "r", delta: 5, at: "2026-01-02T15:00:00.000Z", note: "pharmacy",
+  actor: { uid: "pat", name: "Ada", uiRole: "patient" }, ...extra,
+});
+
+describe("supply history on the server", () => {
+  it("lets the owner and someone who can log and edit change a refill, and keeps the author", async () => {
+    const db = createMemoryDb(supplyPatient());
+    const saved = await reviseSupply(db, { actor: owner, pid: "pat", cmd: supplyEdit(), now: NOW });
+    expect(saved.code).toBe("applied");
+    expect(saved.stock).toBe(14);
+    expect(db.state.patients.pat.meds[0].stock).toBe(14);
+    expect(db.state.patients.pat.stockLog.find(e => e.id === "r")).toMatchObject({ delta: 5, after: 15, note: "pharmacy", by: "patient", byName: "Ada", editedByName: "Ada" });
+    expect(db.state.patients.pat.stockLog.find(e => e.id === "c").after).toBe(14);
+    const replay = await reviseSupply(db, { actor: owner, pid: "pat", cmd: supplyEdit({ delta: 9 }), now: NOW });
+    expect(replay.code).toBe("replay");
+    expect(db.state.patients.pat.meds[0].stock).toBe(14);
+
+    const careDb = createMemoryDb(supplyPatient());
+    careDb.state.patients.pat.access = { care: { permission: "logEdit", name: "Bo" } };
+    const byCare = await reviseSupply(careDb, {
+      actor: { uid: "care", name: "Bo", uiRole: "patient" }, pid: "pat",
+      cmd: supplyEdit({ opId: "care-1", actor: { uid: "care", name: "Bo", uiRole: "caregiver" } }), now: NOW,
+    });
+    expect(byCare.code).toBe("applied");
+    expect(careDb.state.patients.pat.stockLog.find(e => e.id === "r")).toMatchObject({ byName: "Ada", editedBy: "caregiver", editedByName: "Bo" });
+  });
+
+  it("refuses a view-only person, a stranger, and a treatment line", async () => {
+    const db = createMemoryDb(supplyPatient());
+    db.state.patients.pat.access = { care: { permission: "read", name: "Bo" } };
+    const read = await reviseSupply(db, { actor: { uid: "care", name: "Bo", uiRole: "caregiver" }, pid: "pat", cmd: supplyEdit(), now: NOW });
+    expect(read.code).toBe("denied");
+    expect(db.state.patients.pat.meds[0].stock).toBe(11);
+    const stranger = await reviseSupply(db, { actor: { uid: "nope" }, pid: "pat", cmd: supplyEdit({ opId: "x" }), now: NOW });
+    expect(stranger.code).toBe("denied");
+    db.state.patients.pat.stockLog.push({ id: "t", medId: "a", delta: -1, after: 10, at: "2026-01-04T15:00:00.000Z", reason: "taken", key: "dose", by: "patient", byName: "Ada" });
+    const linked = await reviseSupply(db, { actor: owner, pid: "pat", cmd: supplyEdit({ opId: "t-1", entryId: "t", delta: -2 }), now: NOW });
+    expect(linked.code).toBe("dose-linked");
+    expect(db.state.patients.pat.meds[0].stock).toBe(11);
+  });
+
+  it("plans only the supply documents whose balance changed, and a delete", () => {
+    const { patients } = supplyPatient();
+    const med = patients.pat.meds[0];
+    const parent = { ownerUid: "pat", name: "Ada" };
+    const plan = planSupplyRevision({ parent, med, stockLog: patients.pat.stockLog, opExists: false }, supplyEdit(), NOW);
+    expect(plan.result.code).toBe("applied");
+    expect(plan.medStock).toBe(14);
+    expect(plan.deleteId).toBeNull();
+    expect(plan.updates.map(e => e.id).sort()).toEqual(["c", "r"]);
+    expect(plan.updates.find(e => e.id === "s")).toBeUndefined();
+    const gone = planSupplyRevision({ parent, med: { ...med, stock: plan.medStock }, stockLog: plan.updates.concat(patients.pat.stockLog.filter(e => e.id === "s")).map(e => ({ ...e })), opExists: false }, { opId: "del", kind: "delete", medId: "a", entryId: "r" }, NOW);
+    expect(gone.deleteId).toBe("r");
+    expect(gone.medStock).toBe(9);
+    const retry = planSupplyRevision({ parent, med, stockLog: patients.pat.stockLog, opExists: true }, supplyEdit(), NOW);
+    expect(retry.result.code).toBe("replay");
+    expect(retry.updates).toEqual([]);
+    expect(retry.medStock).toBeNull();
   });
 });

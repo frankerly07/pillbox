@@ -83,7 +83,7 @@ input,select,textarea{font:inherit;color:var(--fg);background:var(--surface);bor
 .sheet{background:var(--surface);border:1.5px solid var(--line);border-radius:18px;padding:18px}
 
 /* sheet for dose actions */
-.overlay{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:flex-end;justify-content:center;z-index:20}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:flex-end;justify-content:center;z-index:40}
 .overlay .panel{background:var(--surface);width:100%;max-width:560px;border-radius:20px 20px 0 0;padding:20px max(16px,env(safe-area-inset-right,0px)) calc(20px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));display:flex;flex-direction:column;gap:12px}
 
 /* history bars */
@@ -159,6 +159,12 @@ nav.tabs a[aria-current="page"]{color:var(--accent-text);background:var(--accent
 .supply-grid .big{font-family:var(--f-mono);font-size:1.8rem;font-weight:500;line-height:1.1}
 .delta{text-align:right;font-weight:500;flex:none}
 .delta.plus{color:var(--ok)}
+/* Supply history: the count stays on the right, beside Edit. On a narrow phone the pair wraps under the text instead of overflowing. */
+.supply-row{align-items:center;flex-wrap:wrap}
+.supply-copy{flex:1 1 10em}
+.supply-side{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+.supply-side .delta{min-width:3.2em}
+.supply-side .btn-sm{flex:none}
 /* medicine form: type chips, weekday chips, amount + unit rows */
 fieldset{border:0;margin:0;padding:0;min-width:0}
 legend{font-weight:700;font-size:.92rem;padding:0;margin-bottom:4px}
@@ -252,6 +258,9 @@ textarea{resize:vertical}
 .history-total .big{font-family:var(--f-mono);font-size:2.4rem;font-weight:500;line-height:1}
 .history-day h3{color:var(--muted);font-size:.9rem;text-transform:uppercase;letter-spacing:.06em;margin:4px 4px 2px}
 .history-amt{font-weight:700;text-align:right;display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.history-row{align-items:center;flex-wrap:wrap}
+.history-main{display:flex;flex:1 1 auto;gap:8px;align-items:center;justify-content:space-between;min-width:0}
+.history-row>.btn-sm{flex:none;margin-left:auto}
 .empty-state{text-align:center;display:flex;flex-direction:column;gap:4px}
 /* cycle tracking (optional): logged period days */
 .cal-day .pd-mark{position:absolute;bottom:4px;left:50%;transform:translateX(-50%);width:16px;height:4px;border-radius:2px;background:var(--period)}

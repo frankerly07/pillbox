@@ -223,6 +223,115 @@ export function commitAdministration(patient, cmd = {}, now = Date.now()) {
   return done("applied", "Scheduled dose marked skipped.", key, delta);
 }
 
+// Reasons written by a dose change. Those lines stay tied to the dose log.
+const DOSE_SUPPLY_REASONS = new Set(["taken", "undo", "removed", "edit", "additional", "skip"]);
+
+/** A refill, a count correction, a starting count, or any other line that is not a logged treatment. */
+export function isManualSupplyEntry(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.key) return false;
+  if (DOSE_SUPPLY_REASONS.has(entry.reason)) return false;
+  return true;
+}
+
+function supplyNum(n) {
+  const x = Number(n);
+  return Number.isFinite(x) ? x : 0;
+}
+
+function compareSupply(a, b) {
+  const at = String(a?.at || "").localeCompare(String(b?.at || ""));
+  if (at) return at;
+  return String(a?.id || a?.opId || "").localeCompare(String(b?.id || b?.opId || ""));
+}
+
+/**
+ * Rewrite `after` on this medicine's supply lines so they are a running balance that ends at `finalStock`.
+ * Earlier lines keep their deltas. Only the displayed "left" and the order of the math change.
+ */
+function writeSupplyBalances(stockLog, medId, finalStock) {
+  const indexes = [];
+  stockLog.forEach((e, i) => { if (e && e.medId === medId) indexes.push(i); });
+  const sorted = indexes.slice().sort((i, j) => compareSupply(stockLog[i], stockLog[j]));
+  const sum = round6(sorted.reduce((s, i) => s + supplyNum(stockLog[i].delta), 0));
+  let running = round6(finalStock - sum);
+  for (const i of sorted) {
+    running = round6(running + supplyNum(stockLog[i].delta));
+    stockLog[i] = { ...stockLog[i], after: running };
+  }
+}
+
+function supplyFail(code, message) {
+  return { ok: false, code, message, stock: null, entryId: null };
+}
+
+/**
+ * Edit or delete one manual supply-history entry (refill, count correction, starting count)
+ * and rebuild the running "left" balances for that medicine.
+ * Dose-linked lines are refused: change those through the dose log so the log and the count stay together.
+ * The original author (`by` / `byName`) stays. This change is recorded as editedAt / editedBy / editedByName.
+ * Same opId is a replay and does not apply twice.
+ * @returns {{ok:boolean, code:string, message:string, patient?:object, stock:?number, entryId:?string}}
+ * Codes: applied | replay | bad-command | no-med | supply-missing | future | negative | dose-linked | not-tracked
+ */
+export function reviseSupplyEntry(patient, cmd = {}, now = Date.now()) {
+  const opId = typeof cmd.opId === "string" ? cmd.opId.trim() : "";
+  if (!opId) return supplyFail("bad-command", "This change is missing an id, so it was not saved.");
+  const original = clonePatient(patient);
+  if (original.appliedOps.includes(opId)) {
+    const med = original.meds.find(m => m && m.id === cmd.medId);
+    return { ok: true, code: "replay", message: "Already saved.", patient: original, stock: med && Number.isFinite(med.stock) ? med.stock : null, entryId: cmd.entryId || null };
+  }
+  const kind = cmd.kind;
+  if (kind !== "edit" && kind !== "delete") return supplyFail("bad-command", "That change isn't recognized.");
+  const next = clonePatient(patient);
+  const med = next.meds.find(m => m && m.id === cmd.medId);
+  if (!med) return supplyFail("no-med", "That medicine isn't on this list.");
+  if (typeof med.stock !== "number" || !Number.isFinite(med.stock)) return supplyFail("not-tracked", "Supply isn't tracked for this medicine.");
+  const entryId = cmd.entryId;
+  const idx = next.stockLog.findIndex(e => e && e.medId === med.id && (e.id === entryId || (e.opId && e.opId === entryId)));
+  if (idx < 0) return supplyFail("supply-missing", "That supply entry isn't there.");
+  const entry = next.stockLog[idx];
+  if (!isManualSupplyEntry(entry)) return supplyFail("dose-linked", "This line comes from a logged treatment. Change it from that treatment.");
+
+  const oldDelta = supplyNum(entry.delta);
+  let newDelta = oldDelta;
+  if (kind === "delete") {
+    next.stockLog.splice(idx, 1);
+    newDelta = 0;
+  } else {
+    if (cmd.delta == null || cmd.delta === "" || !Number.isFinite(Number(cmd.delta))) return supplyFail("bad-command", "Enter the amount for this entry.");
+    newDelta = round6(cmd.delta);
+    if ((entry.reason === "refill" || entry.reason === "start") && newDelta < 0) return supplyFail("negative", "That amount can't be negative.");
+    const atMs = new Date(cmd.at).getTime();
+    if (!Number.isFinite(atMs)) return supplyFail("bad-command", "That time isn't valid.");
+    if (atMs > now + 60000) return supplyFail("future", "That time hasn't happened yet.");
+    const actor = cmd.actor || {};
+    const note = String(cmd.note ?? entry.note ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 280);
+    next.stockLog[idx] = {
+      ...entry,
+      delta: newDelta,
+      at: new Date(atMs).toISOString(),
+      note,
+      editedAt: new Date(now).toISOString(),
+      editedBy: labelOf(actor),
+      editedByName: actor.name || "",
+    };
+  }
+  med.stock = round6(med.stock + round6(newDelta - oldDelta));
+  writeSupplyBalances(next.stockLog, med.id, med.stock);
+  next.appliedOps.push(opId);
+  if (next.appliedOps.length > MAX_OPS) next.appliedOps = next.appliedOps.slice(-MAX_OPS);
+  return {
+    ok: true,
+    code: "applied",
+    message: kind === "delete" ? "Supply entry deleted." : "Supply entry updated.",
+    patient: next,
+    stock: med.stock,
+    entryId: entryId || null,
+  };
+}
+
 // ---- shot / dose history ----
 /** Injections are "shots"; every other type is counted as "doses". */
 export function historyNoun(med) {

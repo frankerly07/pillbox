@@ -9,7 +9,7 @@ import * as N from "./native.js";
 import * as R from "./reminders.js";
 import { renderSVG } from "uqr";
 import { areaAfterTap, bodyMapHtml } from "./body-map.js";
-import { doseHistory, historyNoun, historyCount } from "./dose-log.js";
+import { doseHistory, historyNoun, historyCount, isManualSupplyEntry } from "./dose-log.js";
 import { t, tn, getLang, initLang, readLangPref, saveLangPref, LANG_CHOICES, fmtDateL, fmtDateTimeL, capFirst, weekdayShort, weekdayLetter } from "./i18n.js";
 
 const { esc, fmtTime, fmtClock, dayKey } = M;
@@ -396,7 +396,7 @@ function historyView(pid, m) {
    <section class="sheet stack"><div><div class="eyebrow">${esc(w.title)}</div><h2><span aria-hidden="true">${M.typeIcon(m)}</span> ${esc(m.name)} ${esc(m.strength)}</h2></div>
      <div class="history-total"><span class="big mono">${h.total}</span> <span class="muted">${esc(t(w.shot ? (h.total === 1 ? "hist.shotTaken_one" : "hist.shotTaken_other") : (h.total === 1 ? "hist.doseTaken_one" : "hist.doseTaken_other")))}</span></div>
    </section>
-   ${h.total ? h.days.map(g => `<section class="stack-tight history-day"><h3>${esc(fmtDay(g.day))}${pdChip(g.day)}</h3><div class="list">` + g.entries.map(e => `<div class="item"><span class="mono">${fmtClock(e.at)}</span><span class="history-amt">${esc(e.amount)}${e.extra ? ` <span class="chip">${esc(t("chip.additional"))}</span>` : ""}${e.edited ? ` <span class="chip">${esc(t("chip.corrected"))}</span>` : ""}</span></div>`).join("") + `</div></section>`).join("")
+   ${h.total ? h.days.map(g => `<section class="stack-tight history-day"><h3>${esc(fmtDay(g.day))}${pdChip(g.day)}</h3><div class="list">` + g.entries.map(e => `<div class="item history-row"><div class="history-main"><span class="mono">${fmtClock(e.at)}</span><span class="history-amt">${esc(e.amount)}${e.extra ? ` <span class="chip">${esc(t("chip.additional"))}</span>` : ""}${e.edited ? ` <span class="chip">${esc(t("chip.corrected"))}</span>` : ""}</span></div><button type="button" class="btn-sm" data-act="history-edit" data-pid="${esc(pid)}" data-key="${esc(e.key)}" aria-label="${esc(t("hist.editAria", { amount: e.amount, time: fmtClock(e.at) }))}">${esc(t("btn.edit"))}</button></div>`).join("") + `</div></section>`).join("")
      : `<div class="sheet empty-state"><strong>${esc(t(w.shot ? "hist.noShots" : "hist.noDoses"))}</strong><div class="muted">${esc(t(w.shot ? "hist.emptyShots" : "hist.emptyDoses", { name: m.name }))}</div></div>`}`;
 }
 function medsBlock(pid) {
@@ -414,7 +414,7 @@ function medsBlock(pid) {
 }
 function medDetail(pid, m) {
   const p = snap(pid), s = M.supply(m, Date.now(), p.doses), u = s.unit;
-  const log = (p.stockLog || []).filter(e => e.medId === m.id).slice().reverse().slice(0, 40);
+  const log = (p.stockLog || []).filter(e => e.medId === m.id).slice().sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")) || String(b.id || "").localeCompare(String(a.id || ""))).slice(0, 40);
   const st = S.stockForm;
   const runText = s.runOut ? t("supply.runsOut", { date: `<strong>${esc(fmtDate(s.runOut))}</strong>` })
     : esc(s.left == null ? t("supply.setCount")
@@ -442,9 +442,13 @@ function medDetail(pid, m) {
        : `<div class="row"><button class="btn-primary" data-act="stock-refill">${esc(t("supply.addRefill"))}</button><button data-act="stock-adjust">${esc(t("supply.correctCount"))}</button></div>`}
    </section>
    <section class="stack"><h2>${esc(t("supply.history"))}</h2>
-     ${log.length ? `<div class="list">` + log.map(e => `<div class="item"><div style="min-width:0"><strong>${esc(reasonLabel(e.reason))}</strong>${e.note ? ` <span class="muted">· ${esc(noteLabel(e.note))}</span>` : ""}
-       <div class="muted small">${esc(t("supply.dateAt", { date: fmtDate(new Date(e.at)), time: fmtClock(e.at) }))}${e.byName ? " · " + esc(e.byName) : ""}${e.by === "caregiver" ? " " + esc(t("meds.careTeamParen")) : ""}</div></div>
-       <div class="mono delta ${e.delta > 0 ? "plus" : ""}">${e.delta > 0 ? "+" : ""}${M.fmtNum(e.delta)}${e.after != null ? `<div class="muted small">${esc(t("supply.nLeft", { n: M.fmtNum(e.after) }))}</div>` : ""}</div></div>`).join("") + `</div>`
+     ${log.length ? `<div class="list">` + log.map(e => {
+       const id = e.id || e.opId || "";
+       return `<div class="item supply-row"><div class="stack-tight supply-copy"><strong>${esc(reasonLabel(e.reason))}</strong>${e.note ? ` <span class="muted">· ${esc(noteLabel(e.note))}</span>` : ""}${e.editedAt ? ` <span class="chip">${esc(t("chip.corrected"))}</span>` : ""}
+       <div class="muted small">${esc(t("supply.dateAt", { date: fmtDate(new Date(e.at)), time: fmtClock(e.at) }))}${e.byName ? " · " + esc(e.byName) : ""}${e.by === "caregiver" ? " " + esc(t("meds.careTeamParen")) : ""}${e.editedByName ? " · " + esc(t("supply.editedBy", { name: e.editedByName })) : ""}</div></div>
+       <div class="supply-side"><div class="mono delta ${e.delta > 0 ? "plus" : ""}">${e.delta > 0 ? "+" : ""}${M.fmtNum(e.delta)}${e.after != null ? `<div class="muted small">${esc(t("supply.nLeft", { n: M.fmtNum(e.after) }))}</div>` : ""}</div>
+       ${id ? `<button type="button" class="btn-sm" data-act="supply-edit" data-id="${esc(id)}" aria-label="${esc(t("supply.editAria", { reason: reasonLabel(e.reason), date: fmtDate(new Date(e.at)) }))}">${esc(t("btn.edit"))}</button>` : ""}</div></div>`;
+     }).join("") + `</div>`
        : `<p class="muted">${esc(t("supply.historyEmpty"))}</p>`}
    </section>`;
 }
@@ -845,7 +849,8 @@ function editLogForm(d) {
     <div class="muted small">${esc(t("sheet.amountHelp"))}</div></div>
     ${whenFields("e", t("sheet.whenTaken"), S.sheet.date || dayKey(new Date(d.log.at)), timeVal)}
     ${S.sheet.error ? `<div class="banner dup">${esc(S.sheet.error)}</div>` : ""}
-    <div class="row"><button class="btn-primary" type="submit">${esc(t("btn.saveLog"))}</button><button type="button" data-act="edit-cancel">${esc(t("btn.cancel"))}</button></div></form>`;
+    <div class="row"><button class="btn-primary" type="submit">${esc(t("btn.saveLog"))}</button><button type="button" data-act="edit-cancel">${esc(t("btn.cancel"))}</button>${S.sheet.fromHistory ? `<button type="button" class="btn-danger" data-act="remove-log" data-pid="${esc(S.sheet.pid)}" data-key="${esc(d.key)}">${esc(t(S.sheet.confirmRemove ? "sheet.removeConfirm" : "sheet.remove"))}</button>` : ""}</div>
+    ${S.sheet.fromHistory ? `<p class="muted small">${esc(t("hist.removeHelp"))}</p>` : ""}</form>`;
 }
 function additionalForm() {
   const med = snap(S.sheet.pid).meds.find(m => m.id === S.sheet.medId);
@@ -863,8 +868,70 @@ function additionalForm() {
     ${S.sheet.error ? `<div class="banner dup">${esc(S.sheet.error)}</div>` : ""}
     <div class="row"><button class="btn-primary" type="submit">${esc(t("btn.saveLog"))}</button><button type="button" data-act="close-sheet">${esc(t("btn.cancel"))}</button></div></form>`;
 }
+function supplyEntry(pid, id) {
+  const p = snap(pid);
+  return (p.stockLog || []).find(e => e && (e.id === id || e.opId === id)) || null;
+}
+function openSupplyEntry(pid, entry) {
+  if (!entry) return;
+  const dose = entry.key && snap(pid).doses[entry.key];
+  if (dose && (dose.status === "taken" || dose.status === "skipped")) {
+    S.sheet = { pid, key: entry.key, edit: dose.status === "taken", fromHistory: true };
+    return;
+  }
+  S.stockForm = null;
+  S.sheet = { supply: true, pid, medId: entry.medId, entryId: entry.id || entry.opId, locked: !isManualSupplyEntry(entry) };
+}
+function readSupplyForm() {
+  const f = document.getElementById("supplyedit");
+  if (!f || !S.sheet) return;
+  const fd = new FormData(f);
+  if (fd.has("n")) S.sheet.delta = fd.get("n");
+  if (fd.has("note")) S.sheet.note = fd.get("note");
+  if (fd.has("date")) S.sheet.date = fd.get("date");
+  if (fd.has("at")) S.sheet.value = fd.get("at");
+}
+function readEditForm() {
+  const f = document.getElementById("editform");
+  if (!f || !S.sheet) return;
+  const fd = new FormData(f);
+  if (fd.has("amount")) S.sheet.amount = fd.get("amount");
+  if (fd.has("unit")) S.sheet.unit = fd.get("unit");
+  if (fd.has("date")) S.sheet.date = fd.get("date");
+  if (fd.has("at")) S.sheet.value = fd.get("at");
+}
+function supplyEditForm() {
+  const sh = S.sheet, p = snap(sh.pid);
+  const entry = supplyEntry(sh.pid, sh.entryId);
+  const med = p.meds.find(m => m.id === (entry?.medId || sh.medId));
+  if (!entry || !med) { S.sheet = null; return ""; }
+  if (sh.locked || !isManualSupplyEntry(entry)) {
+    return `<div class="eyebrow">${esc(t("supply.history"))}</div><h2>${esc(reasonLabel(entry.reason))}</h2><p>${esc(t("supply.locked"))}</p>`;
+  }
+  const added = entry.reason === "refill" || entry.reason === "start";
+  const when = new Date(entry.at);
+  const day = sh.date || (isNaN(when.getTime()) ? dayKey(new Date()) : dayKey(when));
+  const time = sh.value || (isNaN(when.getTime()) ? "12:00" : M.hm(when));
+  const shown = sh.delta != null ? sh.delta : (Number.isFinite(Number(entry.delta)) ? M.fmtNum(entry.delta) : "");
+  const note = sh.note != null ? sh.note : (entry.note || "");
+  return `<form class="stack" id="supplyedit"><div class="eyebrow">${esc(t("supply.history"))}</div><h2>${esc(reasonLabel(entry.reason))}</h2>
+    <p class="muted">${esc(t("supply.editHelp"))}</p>
+    <div class="field"><label for="s-edit-n">${esc(t(added ? "supply.amountAdded" : "supply.amountChange"))}</label>
+      <input id="s-edit-n" name="n" type="number" ${added ? 'min="0"' : ""} step="any" inputmode="decimal" required value="${esc(shown)}">
+      ${added ? "" : `<div class="muted small">${esc(t("supply.amountChangeHelp"))}</div>`}</div>
+    ${whenFields("s-edit", t("ev.when"), day, time)}
+    <div class="field"><label for="s-edit-note">${esc(t("supply.note"))}</label><input id="s-edit-note" name="note" maxlength="280" value="${esc(note)}"></div>
+    ${sh.error ? `<div class="banner dup">${esc(sh.error)}</div>` : ""}
+    <div class="row"><button class="btn-primary" type="submit">${esc(t("btn.save"))}</button><button type="button" data-act="close-sheet">${esc(t("btn.cancel"))}</button><button type="button" class="btn-danger" data-act="supply-delete">${esc(t(sh.confirmDelete ? "supply.deleteConfirm" : "supply.deleteEntry"))}</button></div>
+    <p class="muted small">${esc(t("supply.deleteHelp"))}</p></form>`;
+}
 function sheetView() {
   if (!S.sheet) return "";
+  if (S.sheet.supply) {
+    const body = supplyEditForm();
+    if (!S.sheet) return "";
+    return `<div class="overlay" data-act="close-sheet"><div class="panel" role="dialog" aria-label="${esc(t("supply.editTitle"))}">${body}<button class="btn-quiet" data-act="close-sheet">${esc(t("btn.close"))}</button></div></div>`;
+  }
   const { pid, key } = S.sheet, p = snap(pid);
   const wrap = body => `<div class="overlay" data-act="close-sheet"><div class="panel" role="dialog" aria-label="${esc(t("sheet.aria"))}">${body}<button class="btn-quiet" data-act="close-sheet">${esc(t("btn.close"))}</button></div></div>`;
   if (S.sheet.ev) return `<div class="overlay" data-act="close-sheet"><div class="panel" role="dialog" aria-label="${esc(t(S.sheet.evId ? "ev.edit" : "ev.log"))}">${eventSheet()}</div></div>`;
@@ -901,13 +968,19 @@ function route() {
   render(); window.scrollTo(0, 0);
 }
 
+function doseFromLog(pid, key, log) {
+  const med = snap(pid).meds.find(m => m.id === log.medId);
+  if (!med) return null;
+  return { key, med, day: log.day, time: log.time || log.slot, slot: log.slot || log.time, when: log.at ? new Date(log.at).getTime() : Date.now(), status: log.status, log };
+}
 function findDose(pid, key) {
   const p = snap(pid), log = p.doses[key];
-  if (log && log.extra) { // as-needed / extra doses aren't on the schedule
-    const med = p.meds.find(m => m.id === log.medId);
-    return med && { key, med, day: log.day, time: log.time, slot: log.time, when: new Date(log.at).getTime(), status: log.status, log };
-  }
-  return M.dosesOn(M.parseDay(key.split("_")[1]), p.meds, p.doses, opts()).find(x => x.key === key);
+  if (log && log.extra) return doseFromLog(pid, key, log); // as-needed / extra doses aren't on the schedule
+  const dayPart = String(key || "").split("_")[1];
+  const scheduled = /^\d{4}-\d{2}-\d{2}$/.test(dayPart || "") ? M.dosesOn(M.parseDay(dayPart), p.meds, p.doses, opts()).find(x => x.key === key) : null;
+  if (scheduled) return scheduled;
+  // Shot history can still show a log after the schedule no longer lists that day.
+  return log ? doseFromLog(pid, key, log) : null;
 }
 // Copy the form into S.editing. Fields that aren't shown for the current type/frequency keep their last value.
 function readForm() {
@@ -957,8 +1030,11 @@ function cleanSchedule(sc) {
 }
 // Remember the picked time so a background redraw (new data, 30 s tick) doesn't reset the picker.
 document.addEventListener("input", e => {
-  if (["t-at", "e-at", "a-at"].includes(e.target.id) && S.sheet) S.sheet.value = e.target.value;
-  if (["t-date", "e-date", "a-date"].includes(e.target.id) && S.sheet) S.sheet.date = e.target.value;
+  if (["t-at", "e-at", "a-at", "s-edit-at"].includes(e.target.id) && S.sheet) S.sheet.value = e.target.value;
+  if (["t-date", "e-date", "a-date", "s-edit-date"].includes(e.target.id) && S.sheet) S.sheet.date = e.target.value;
+  if (e.target.id === "s-edit-n" && S.sheet) S.sheet.delta = e.target.value;
+  if (e.target.id === "s-edit-note" && S.sheet) S.sheet.note = e.target.value;
+  if (e.target.id === "e-amt" && S.sheet) S.sheet.amount = e.target.value;
   if (e.target.id === "drug-q" && S.drug) S.drug.query = e.target.value;
   if (e.target.id === "drug-code" && S.drug) S.drug.code = e.target.value;
 });
@@ -996,6 +1072,7 @@ document.addEventListener("click", async e => {
       case "log-additional": S.sheet = { pid, additional: true, medId: el.dataset.med }; break;
       case "force": await logAdditional(S.pid, snap().meds.find(m => m.id === el.dataset.med), new Date(), null, null, true); S.alert = null; break;
       case "remove-log":
+        readEditForm();
         if (!S.sheet?.confirmRemove) { S.sheet = { ...(S.sheet || { pid, key: el.dataset.key }), pid, key: el.dataset.key || S.sheet?.key, confirmRemove: true }; break; }
         await undoDose(pid, el.dataset.key || S.sheet.key); S.sheet = null; toast(t("toast.logRemoved")); break;
       case "dismiss": S.alert = null; break;
@@ -1004,7 +1081,7 @@ document.addEventListener("click", async e => {
       // From the Today "Missed" list: straight to the date + time picker, starting at the scheduled date and time.
       case "missed-log": S.sheet = { pid, key: el.dataset.key, edit: true }; break;
       case "edit-time": S.sheet = { pid, key: el.dataset.key, edit: true }; document.getElementById("toast").hidden = true; break;
-      case "edit-cancel": if (S.sheet) { S.sheet.edit = false; S.sheet.error = ""; if (S.sheet.group) S.sheet = null; } break;
+      case "edit-cancel": if (S.sheet?.fromHistory) { S.sheet = null; break; } if (S.sheet) { S.sheet.edit = false; S.sheet.error = ""; if (S.sheet.group) S.sheet = null; } break;
       case "ev-new": S.sheet = newEventSheet(pid); break;
       case "ev-open": S.sheet = editEventSheet(pid, el.dataset.id); break;
       case "ev-type": readEventForm(); S.sheet.ev.type = el.dataset.type; break;
@@ -1094,6 +1171,16 @@ document.addEventListener("click", async e => {
       case "stock-refill": S.stockForm = { mode: "refill" }; break;
       case "stock-adjust": S.stockForm = { mode: "adjust" }; break;
       case "stock-cancel": S.stockForm = null; break;
+      case "history-edit": S.sheet = { pid, key: el.dataset.key, edit: true, fromHistory: true }; break;
+      case "supply-edit": openSupplyEntry(pid, supplyEntry(pid, el.dataset.id)); break;
+      case "supply-delete": {
+        if (!S.sheet?.supply) break;
+        readSupplyForm();
+        if (!S.sheet.confirmDelete) { S.sheet.confirmDelete = true; S.sheet.error = ""; break; }
+        const res = await S.store.reviseSupply(S.sheet.pid, { opId: M.uid(), kind: "delete", medId: S.sheet.medId, entryId: S.sheet.entryId, actor: actor(), now: Date.now() });
+        if (!res?.ok && res?.code !== "replay") { S.sheet.error = commitError(res || {}); break; }
+        S.sheet = null; toast(t("toast.supplyDeleted")); break;
+      }
       case "addtime": readForm(); S.editing.times.push(S.editing.times.length ? "20:00" : "08:00"); break;
       case "rmtime": readForm(); S.editing.times.splice(Number(el.dataset.i), 1); break;
       case "cal-toggle": {
@@ -1279,6 +1366,21 @@ document.addEventListener("submit", async e => {
       if (S.stockForm.mode === "refill") { await adjustStock(S.pid, m.id, n, stockEv("refill", note)); toast(t("toast.added", { qty: M.qty(n, M.normalizeMed(m).supplyUnit) })); }
       else { if (!Number.isFinite(m.stock)) await S.store.saveMed(S.pid, { ...m, stock: 0 }); await adjustStock(S.pid, m.id, n - (m.stock || 0), stockEv("adjust", note)); toast(t("toast.countSaved")); }
       S.stockForm = null;
+    } else if (f.id === "supplyedit") {
+      const sh = S.sheet;
+      if (!sh?.supply) return;
+      const entry = supplyEntry(sh.pid, sh.entryId);
+      if (!entry || !isManualSupplyEntry(entry)) { sh.error = t("supply.locked"); render(); return; }
+      const fd = new FormData(f), picked = M.logMoment(fd.get("date"), fd.get("at")), when = picked.at;
+      if (!when) { sh.error = t(picked.error === "future" ? "err.futureWhen" : "err.pickWhen"); render(); return; }
+      const n = Number(fd.get("n"));
+      if (!Number.isFinite(n)) { sh.error = t("err.amount"); render(); return; }
+      const res = await S.store.reviseSupply(sh.pid, {
+        opId: M.uid(), kind: "edit", medId: entry.medId, entryId: entry.id || entry.opId,
+        delta: n, at: when.toISOString(), note: String(fd.get("note") || ""), actor: actor(), now: Date.now(),
+      });
+      if (!res?.ok && res?.code !== "replay") { sh.error = commitError(res || {}); render(); return; }
+      toast(t("toast.supplyUpdated")); S.sheet = null;
     } else if (f.id === "joinform") {
       const code = new FormData(f).get("code");
       const preview = await S.store.previewInvite(code);

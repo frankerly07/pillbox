@@ -9,9 +9,9 @@
 // a real deploy must bundle ../src first (see README). Do not point a production
 // project at this tree and deploy it as part of the app build.
 import { can } from "../src/access.js";
-import { acceptInvite, commitDose, createInvite, planDoseCommit, previewInvite, revokeCaregiver } from "../src/cloud-handlers.js";
+import { acceptInvite, commitDose, createInvite, planDoseCommit, planSupplyRevision, previewInvite, revokeCaregiver } from "../src/cloud-handlers.js";
 
-export const handlers = { createInvite, previewInvite, acceptInvite, revokeCaregiver, commitDose, planDoseCommit };
+export const handlers = { createInvite, previewInvite, acceptInvite, revokeCaregiver, commitDose, planDoseCommit, planSupplyRevision };
 
 const REFUSE = "Refusing to register PillAlly Cloud Functions. They are not deployed. Deploying requires the Firebase Blaze plan (billing). This repository does not enable billing and does not contain credentials. Read the README before setting PILLBOX_FUNCTIONS_DEPLOY=1.";
 
@@ -39,6 +39,7 @@ export async function register() {
     revokeCaregiver: call(revokeCaregiver),
     // Re-reads the medicine and dose inside the transaction, then uses the tested planner.
     commitDose: onCall(async (request) => commitDoseInTransaction(fs, request)),
+    reviseSupply: onCall(async (request) => reviseSupplyInTransaction(fs, request)),
   };
 }
 
@@ -76,6 +77,43 @@ async function commitDoseInTransaction(fs, request) {
     if (plan.deleteDose) tx.delete(fs.doc("patients/" + pid + "/doses/" + plan.deleteDose));
     if (plan.stockEntry) tx.set(fs.doc("patients/" + pid + "/stock/" + cmd.opId), defined(plan.stockEntry));
     if (plan.audit) tx.set(fs.doc("patients/" + pid + "/doseAudit/" + cmd.opId), defined(plan.audit));
+    tx.set(opRef, { opId: cmd.opId, at: Date.now() });
+    return plan.result;
+  });
+  if (!outcome.ok) throw new HttpsError(outcome.code === "not-found" ? "not-found" : "permission-denied", outcome.message || "Not allowed");
+  return outcome;
+}
+
+async function reviseSupplyInTransaction(fs, request) {
+  const { HttpsError } = await import("firebase-functions/v2/https");
+  const data = request.data || {};
+  const actor = { uid: request.auth?.uid || null, name: request.auth?.token?.name || "" };
+  const { pid, cmd } = data;
+  if (!actor.uid || !pid || !cmd?.opId || !cmd?.medId || !cmd?.entryId) throw new HttpsError("invalid-argument", "Missing the supply change.");
+  const outcome = await fs.runTransaction(async (tx) => {
+    const parentRef = fs.doc("patients/" + pid);
+    const parentSnap = await tx.get(parentRef);
+    if (!parentSnap.exists) return { ok: false, code: "not-found", message: "That record doesn't exist.", stock: null };
+    const parent = { id: pid, ...parentSnap.data() };
+    if (!can(actor, parent, "log")) return { ok: false, code: "denied", message: "You don't have access to change supply for this person.", stock: null };
+    const medRef = fs.doc("patients/" + pid + "/meds/" + cmd.medId);
+    const medSnap = await tx.get(medRef);
+    const opRef = fs.doc("patients/" + pid + "/ops/" + cmd.opId);
+    const opSnap = await tx.get(opRef);
+    const stockSnap = await tx.get(fs.collection("patients/" + pid + "/stock").where("medId", "==", cmd.medId));
+    const stockLog = stockSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+    const plan = planSupplyRevision({
+      parent, med: medSnap.exists ? { ...medSnap.data(), id: cmd.medId } : null, stockLog, opExists: opSnap.exists(),
+    }, cmd, Date.now());
+    if (plan.result.code !== "applied") return plan.result;
+    if (plan.medStock != null) tx.update(medRef, { stock: plan.medStock });
+    for (const entry of plan.updates) {
+      const id = entry.id;
+      const rest = { ...entry };
+      delete rest.id;
+      tx.set(fs.doc("patients/" + pid + "/stock/" + id), defined(rest));
+    }
+    if (plan.deleteId) tx.delete(fs.doc("patients/" + pid + "/stock/" + plan.deleteId));
     tx.set(opRef, { opId: cmd.opId, at: Date.now() });
     return plan.result;
   });

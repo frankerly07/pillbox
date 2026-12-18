@@ -6,7 +6,7 @@ import {
   generateInviteCode, grantAccess, hashInviteCode, inviteFailureMessage, parseInviteInput,
   previewInviteRecord, rateLimitOk, recentFailures,
 } from "./access.js";
-import { commitAdministration } from "./dose-log.js";
+import { commitAdministration, reviseSupplyEntry } from "./dose-log.js";
 
 function denied(message) {
   return { ok: false, code: "denied", message };
@@ -152,6 +152,88 @@ export function planDoseCommit({ parent, med, dose, opExists }, cmd, now = Date.
     stockEntry: result.stockEntry || null,
     audit: result.audit || null,
   };
+}
+
+function publicSupply(result) {
+  return {
+    ok: result.ok,
+    code: result.code,
+    message: result.message,
+    stock: result.stock ?? null,
+    entryId: result.entryId || null,
+  };
+}
+
+function sameSupplyEntry(a, b) {
+  if (!a || !b) return false;
+  const keys = ["delta", "after", "at", "note", "reason", "editedAt", "editedBy", "editedByName", "by", "byName", "medId"];
+  return keys.every(k => (a[k] ?? null) === (b[k] ?? null));
+}
+
+/**
+ * What a transaction should write after re-reading this medicine's supply lines.
+ * Retries are a no-op once `opExists`. Callers must run this on data read inside the transaction.
+ * `updates` are supply documents whose delta, time, note, or running balance changed.
+ */
+export function planSupplyRevision({ parent, med, stockLog, opExists }, cmd, now = Date.now()) {
+  const patient = {
+    ...(parent || {}),
+    meds: med ? [structuredClone(med)] : [],
+    doses: {},
+    stockLog: structuredClone(stockLog || []),
+    doseAudit: [],
+    appliedOps: opExists ? [cmd.opId] : [],
+  };
+  const result = reviseSupplyEntry(patient, cmd, now);
+  if (result.code !== "applied") {
+    return { result: publicSupply(result), medStock: null, updates: [], deleteId: null };
+  }
+  const medOut = result.patient.meds.find(m => m.id === cmd.medId);
+  const before = new Map((stockLog || []).filter(Boolean).map(e => [e.id || e.opId, e]));
+  const updates = [];
+  let deleteId = null;
+  const afterIds = new Set();
+  for (const e of result.patient.stockLog) {
+    if (!e || e.medId !== cmd.medId) continue;
+    const id = e.id || e.opId;
+    afterIds.add(id);
+    if (!sameSupplyEntry(before.get(id), e)) updates.push(e);
+  }
+  for (const e of stockLog || []) {
+    if (!e || e.medId !== cmd.medId) continue;
+    const id = e.id || e.opId;
+    if (id && !afterIds.has(id)) deleteId = id;
+  }
+  return {
+    result: publicSupply(result),
+    medStock: medOut && typeof medOut.stock === "number" ? medOut.stock : null,
+    updates,
+    deleteId,
+  };
+}
+
+/**
+ * Edit or delete one manual supply entry for someone who can log and edit.
+ * `actor.uiRole` is not read; `can()` uses the uid only. The entry keeps its original author.
+ */
+export async function reviseSupply(db, { actor, pid, cmd, now = Date.now() } = {}) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const loaded = await db.readPatient(pid);
+    if (!loaded) return { ok: false, code: "not-found", message: "That record doesn't exist.", stock: null };
+    if (!can(actor, loaded.patient, "log")) {
+      return { ok: false, code: "denied", message: "You don't have access to change supply for this person.", stock: null };
+    }
+    const result = reviseSupplyEntry(loaded.patient, cmd, now);
+    if (result.code !== "applied") return publicSupply(result);
+    try {
+      await db.savePatient(pid, result.patient, loaded.rev);
+      return publicSupply(result);
+    } catch (err) {
+      if (err && err.code === "conflict") continue;
+      throw err;
+    }
+  }
+  return { ok: false, code: "conflict", message: "Couldn't save because someone else saved at the same time. Try again.", stock: null };
 }
 
 /**
