@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { commitAdministration, supplyUsed, doseHistory, historyNoun, historyCount } from "./dose-log.js";
+import { commitAdministration, supplyUsed, doseHistory, historyNoun, historyCount, reviseSupplyEntry, isManualSupplyEntry } from "./dose-log.js";
 import { doseAnchors, dosesOn, normalizeMed, scheduledOn, supplyPerDose, doseKey, dayKey } from "./model.js";
 
 const NOW = new Date(2026, 10, 4, 12, 0).getTime(); // Wed 4 Nov 2026 noon
@@ -268,5 +268,164 @@ describe("doseHistory counts and groups taken treatments", () => {
     expect(historyCount({ type: "pill" }, 2)).toBe("2 doses");
     expect(historyNoun({ type: "infusion" }).title).toBe("Dose history");
     expect(historyCount({}, 0)).toBe("0 doses");
+  });
+});
+
+function round6(n) { return Math.round(Number(n) * 1e6) / 1e6; }
+function expectBalances(patient, medId) {
+  const med = patient.meds.find(m => m.id === medId);
+  const entries = patient.stockLog.filter(e => e && e.medId === medId).slice()
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)) || String(a.id || "").localeCompare(String(b.id || "")));
+  const sum = entries.reduce((s, e) => s + Number(e.delta), 0);
+  let running = round6(med.stock - sum);
+  for (const e of entries) {
+    running = round6(running + Number(e.delta));
+    expect(e.after).toBeCloseTo(running);
+  }
+  expect(med.stock).toBeCloseTo(running);
+}
+
+describe("editing and deleting supply history", () => {
+  const NOW = new Date(2026, 0, 5, 12).getTime();
+  const me = { uid: "me", name: "Ada", uiRole: "patient" };
+  function base() {
+    return {
+      id: "p", ownerUid: "me", name: "Me",
+      meds: [
+        normalizeMed({ id: "a", name: "Himlibra", type: "injection", doseAmount: 1, doseUnit: "doses", supplyUnit: "pens", times: ["08:00"], stock: 28, schedule: { kind: "daily" } }),
+        normalizeMed({ id: "b", name: "Other", type: "pill", doseAmount: 1, doseUnit: "pills", supplyUnit: "pills", times: ["08:00"], stock: 5, schedule: { kind: "daily" } }),
+      ],
+      doses: { dose1: { medId: "a", status: "taken", at: "2026-01-02T15:00:00.000Z", amount: 1, unit: "doses", used: 1 } },
+      stockLog: [
+        { id: "s", medId: "a", delta: 30, after: 30, at: "2026-01-01T15:00:00.000Z", reason: "start", by: "patient", byName: "Ada", note: "" },
+        { id: "t", medId: "a", delta: -1, after: 29, at: "2026-01-02T15:00:00.000Z", reason: "taken", key: "dose1", by: "patient", byName: "Ada", note: "" },
+        { id: "r", medId: "a", delta: 2, after: 31, at: "2026-01-03T15:00:00.000Z", reason: "refill", note: "CVS", by: "caregiver", byName: "Bo" },
+        { id: "c", medId: "a", delta: -3, after: 28, at: "2026-01-04T15:00:00.000Z", reason: "adjust", note: "dropped", by: "patient", byName: "Ada" },
+        { id: "o", medId: "b", delta: 5, after: 5, at: "2026-01-01T15:00:00.000Z", reason: "start", by: "patient", byName: "Ada" },
+      ],
+      doseAudit: [], appliedOps: [], events: { e1: { id: "e1" } },
+    };
+  }
+  const edit = (extra = {}) => ({ opId: "edit-1", kind: "edit", medId: "a", entryId: "r", delta: 5, at: "2026-01-03T15:00:00.000Z", note: "pharmacy", actor: me, ...extra });
+
+  it("treats refills and corrections as manual, and treatment lines as dose-linked", () => {
+    const p = base();
+    expect(isManualSupplyEntry(p.stockLog[2])).toBe(true);
+    expect(isManualSupplyEntry(p.stockLog[3])).toBe(true);
+    expect(isManualSupplyEntry(p.stockLog[1])).toBe(false);
+    expect(isManualSupplyEntry({ reason: "removed", medId: "a", delta: 1 })).toBe(false);
+  });
+
+  it("changes a refill amount and rebuilds the running balances and the count", () => {
+    const start = base();
+    const res = reviseSupplyEntry(start, edit(), NOW);
+    expect(res.code).toBe("applied");
+    expect(res.stock).toBe(31);
+    expect(res.patient.meds[0].stock).toBe(31);
+    expect(res.patient.meds[1].stock).toBe(5);
+    const refill = res.patient.stockLog.find(e => e.id === "r");
+    expect(refill).toMatchObject({ delta: 5, after: 34, note: "pharmacy", by: "caregiver", byName: "Bo", editedBy: "patient", editedByName: "Ada" });
+    expect(refill.editedAt).toBe(new Date(NOW).toISOString());
+    expect(res.patient.stockLog.find(e => e.id === "s").after).toBe(30);
+    expect(res.patient.stockLog.find(e => e.id === "t")).toMatchObject({ delta: -1, after: 29, key: "dose1" });
+    expect(res.patient.stockLog.find(e => e.id === "c").after).toBe(31);
+    expect(res.patient.stockLog.find(e => e.id === "o")).toEqual(start.stockLog[4]);
+    expect(res.patient.doses).toEqual(start.doses);
+    expect(res.patient.events).toEqual(start.events);
+    expectBalances(res.patient, "a");
+    expect(start.meds[0].stock).toBe(28);
+    const again = reviseSupplyEntry(res.patient, edit({ delta: 9, note: "nope" }), NOW);
+    expect(again.code).toBe("replay");
+    expect(again.patient.meds[0].stock).toBe(31);
+    expect(again.patient.stockLog.find(e => e.id === "r").note).toBe("pharmacy");
+  });
+
+  it("moves a refill earlier and recomputes left-balances without changing the count", () => {
+    const res = reviseSupplyEntry(base(), edit({ delta: 2, note: "CVS", at: "2025-12-15T15:00:00.000Z" }), NOW);
+    expect(res.patient.meds[0].stock).toBe(28);
+    const order = res.patient.stockLog.filter(e => e.medId === "a").slice().sort((a, b) => a.at.localeCompare(b.at)).map(e => [e.id, e.after]);
+    expect(order).toEqual([["r", 2], ["s", 32], ["t", 31], ["c", 28]]);
+    expectBalances(res.patient, "a");
+  });
+
+  it("edits a negative correction and deletes an entry, then the count matches the ledger", () => {
+    const corrected = reviseSupplyEntry(base(), { opId: "adj", kind: "edit", medId: "a", entryId: "c", delta: -1, at: "2026-01-04T15:00:00.000Z", note: "one dropped", actor: me }, NOW);
+    expect(corrected.patient.meds[0].stock).toBe(30);
+    expect(corrected.patient.stockLog.find(e => e.id === "c")).toMatchObject({ delta: -1, after: 30, note: "one dropped" });
+    expectBalances(corrected.patient, "a");
+    const removed = reviseSupplyEntry(corrected.patient, { opId: "del", kind: "delete", medId: "a", entryId: "r", actor: me }, NOW);
+    expect(removed.code).toBe("applied");
+    expect(removed.patient.stockLog.find(e => e.id === "r")).toBeUndefined();
+    expect(removed.patient.meds[0].stock).toBe(28);
+    expect(removed.patient.stockLog.find(e => e.id === "t").after).toBe(29);
+    expect(removed.patient.stockLog.find(e => e.id === "c").after).toBe(28);
+    expect(removed.patient.meds[1].stock).toBe(5);
+    expectBalances(removed.patient, "a");
+    expectBalances(removed.patient, "b");
+  });
+
+  it("refuses dose-linked lines, future times, negative refills, and a missing entry", () => {
+    const start = base();
+    const linked = reviseSupplyEntry(start, edit({ entryId: "t", delta: -2 }), NOW);
+    expect(linked.code).toBe("dose-linked");
+    expect(linked.patient).toBeUndefined();
+    const future = reviseSupplyEntry(start, edit({ at: new Date(NOW + 2 * 3600000).toISOString() }), NOW);
+    expect(future.code).toBe("future");
+    const negative = reviseSupplyEntry(start, edit({ delta: -4 }), NOW);
+    expect(negative.code).toBe("negative");
+    expect(reviseSupplyEntry(start, edit({ entryId: "nope" }), NOW).code).toBe("supply-missing");
+    expect(reviseSupplyEntry(start, edit({ opId: "" }), NOW).code).toBe("bad-command");
+    start.meds[0].stock = null;
+    expect(reviseSupplyEntry(start, edit(), NOW).code).toBe("not-tracked");
+    expect(base().meds[0].stock).toBe(28);
+  });
+});
+
+describe("editing a shot from dose history", () => {
+  const NOW = new Date(2026, 10, 20, 12).getTime();
+  const actor = { uid: "me", name: "Me", uiRole: "patient" };
+  const shot = () => ({
+    id: "p", ownerUid: "me", name: "Me",
+    meds: [normalizeMed({ id: "h", name: "Himlibra", type: "injection", doseAmount: 1, doseUnit: "doses", supplyUnit: "pens", times: ["08:00"], stock: 3, start: "2026-11-04", schedule: { kind: "everyNWeeks", n: 2 } })],
+    doses: {}, stockLog: [], doseAudit: [], appliedOps: [],
+  });
+  const keyFor = day => doseKey("h", day, "08:00");
+  const take = (p, opId, day, h, m) => {
+    const [y, mo, d] = day.split("-").map(Number);
+    const res = commitAdministration(p, { opId, kind: "log", medId: "h", key: keyFor(day), slot: "08:00", day, time: "08:00", at: new Date(y, mo - 1, d, h, m).toISOString(), actor }, NOW);
+    expect(res.code).toBe("applied");
+    return res.patient;
+  };
+
+  it("changes the date, time, and amount, and removing it puts the supply back", () => {
+    let p = shot();
+    p = take(p, "o1", "2026-11-04", 8, 0);
+    p = take(p, "o2", "2026-11-18", 8, 5);
+    expect(p.meds[0].stock).toBe(1);
+    const first = keyFor("2026-11-04");
+    const edited = commitAdministration(p, {
+      opId: "o3", kind: "edit", medId: "h", key: first, amount: 2, unit: "doses",
+      at: new Date(2026, 10, 5, 9, 30).toISOString(), actor,
+    }, NOW);
+    expect(edited.code).toBe("applied");
+    expect(edited.patient.meds[0].stock).toBe(0);
+    expect(edited.patient.doses[first]).toMatchObject({ amount: 2, unit: "doses", used: 2, editedBy: "Me" });
+    const history = doseHistory(edited.patient.meds[0], edited.patient.doses);
+    expect(history.total).toBe(2);
+    expect(history.days.map(d => d.day)).toEqual(["2026-11-18", "2026-11-05"]);
+    expect(history.days[1].entries[0]).toMatchObject({ key: first, time: "09:30", amount: "2 doses", extra: false, edited: true });
+    const net = edited.patient.stockLog.filter(e => e.key === first).reduce((s, e) => s + e.delta, 0);
+    expect(net).toBeCloseTo(-2);
+    expectBalances(edited.patient, "h");
+
+    const removed = commitAdministration(edited.patient, { opId: "o4", kind: "remove", medId: "h", key: first, actor }, NOW);
+    expect(removed.patient.doses[first]).toBeUndefined();
+    expect(removed.patient.meds[0].stock).toBe(2);
+    const left = doseHistory(removed.patient.meds[0], removed.patient.doses);
+    expect(left.total).toBe(1);
+    expect(left.days[0].entries[0].key).toBe(keyFor("2026-11-18"));
+    expectBalances(removed.patient, "h");
+    expect(removed.patient.meds[0].times).toEqual(["08:00"]);
+    expect(removed.patient.meds[0].schedule).toEqual(p.meds[0].schedule);
   });
 });

@@ -3,8 +3,8 @@
 //   CloudStore: Firebase Auth + Firestore. Invites and caregiver writes go through Cloud Functions,
 //   which are not deployed in this build (they need Blaze billing). Owner writes use a transaction.
 import { uid, dayKey, normalizeMed, normalizeEvent, anchorsToLastDose, doseAnchors, COLORS } from "./model.js";
-import { commitAdministration } from "./dose-log.js";
-import { planDoseCommit } from "./cloud-handlers.js";
+import { commitAdministration, reviseSupplyEntry } from "./dose-log.js";
+import { planDoseCommit, planSupplyRevision } from "./cloud-handlers.js";
 import { buildBackup, emptyPatient, migrateLocalData, migrateCycleData, planImport } from "./migrate.js";
 import { firebaseConfig } from "./firebase-config.js";
 import { t } from "./i18n.js";
@@ -226,6 +226,16 @@ export class LocalStore {
     }
     this.emit(pid);
   }
+  async reviseSupply(pid, cmd = {}) {
+    const p = this.data.patients[pid];
+    if (!p) return { ok: false, code: "not-found", message: t("commit.not-found"), stock: null };
+    const result = reviseSupplyEntry(p, cmd, cmd.now || Date.now());
+    if (result.code === "applied") {
+      this.data.patients[pid] = result.patient;
+      this.emit(pid);
+    }
+    return { ok: result.ok, code: result.code, message: result.message, stock: result.stock ?? null, entryId: result.entryId || cmd.entryId || null };
+  }
   async createInvite() { throw new Error(t("sync.phone.detail")); }
   async previewInvite() { throw new Error(t("sync.phone.detail")); }
   async acceptInvite() { throw new Error(t("sync.phone.detail")); }
@@ -395,6 +405,40 @@ export class CloudStore {
     b.update(doc(this.db, "patients", pid, "meds", medId), { stock: increment(delta) });
     b.set(doc(collection(this.db, "patients", pid, "stock")), { medId, delta, at: new Date().toISOString(), ...ev });
     await b.commit();
+  }
+  async reviseSupply(pid, cmd = {}) {
+    if (pid !== this.user.uid) return this.callFn("reviseSupply", { pid, cmd });
+    const { doc, collection, query, where, getDocs, runTransaction } = this.F;
+    // The client transaction can re-read documents, not a query. List this medicine's
+    // supply lines first, then read those same documents inside the transaction.
+    const listed = await getDocs(query(collection(this.db, "patients", pid, "stock"), where("medId", "==", cmd.medId)));
+    const ids = listed.docs.map(d => d.id);
+    return runTransaction(this.db, async (tx) => {
+      const parentRef = doc(this.db, "patients", pid);
+      const parentSnap = await tx.get(parentRef);
+      const parent = parentSnap.exists() ? { id: pid, ...parentSnap.data() } : { id: pid, ownerUid: pid };
+      const medRef = doc(this.db, "patients", pid, "meds", cmd.medId);
+      const medSnap = await tx.get(medRef);
+      const opRef = doc(this.db, "patients", pid, "ops", cmd.opId);
+      const opSnap = await tx.get(opRef);
+      const stockLog = [];
+      for (const id of ids) {
+        const snap = await tx.get(doc(this.db, "patients", pid, "stock", id));
+        if (snap.exists()) stockLog.push({ ...snap.data(), id: snap.id });
+      }
+      const plan = planSupplyRevision({
+        parent, med: medSnap.exists() ? { ...medSnap.data(), id: cmd.medId } : null, stockLog, opExists: opSnap.exists(),
+      }, cmd, cmd.now || Date.now());
+      if (plan.result.code !== "applied") return plan.result;
+      if (plan.medStock != null) tx.update(medRef, { stock: plan.medStock });
+      for (const entry of plan.updates) {
+        const { id, ...rest } = entry;
+        tx.set(doc(this.db, "patients", pid, "stock", id), defined(rest));
+      }
+      if (plan.deleteId) tx.delete(doc(this.db, "patients", pid, "stock", plan.deleteId));
+      tx.set(opRef, { opId: cmd.opId, at: Date.now() });
+      return plan.result;
+    });
   }
   async createInvite(pid, permission) { return this.callFn("createInvite", { patientId: pid, permission, patientName: this.user.name }); }
   async previewInvite(codeText) { return this.callFn("previewInvite", { codeText }); }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { LocalStore, sampleMeds, CYCLE_KEY, loadCycle, saveCycle } from "./store.js";
 import { setLang } from "./i18n.js";
-import { doseLabel, sampleText, calendarDescription } from "./model.js";
+import { doseLabel, sampleText, calendarDescription, normalizeMed } from "./model.js";
 
 afterEach(() => setLang("en"));
 
@@ -56,6 +56,27 @@ describe("LocalStore", () => {
     await expect(store.createInvite()).rejects.toThrow(/este teléfono/);
     await expect(store.signIn()).rejects.toThrow(/sincronización/);
     expect((await store.commitDose("nobody", {})).message).toBe("Ese registro no está en este teléfono.");
+  });
+
+  it("saves an edited refill and does not apply the same change twice", async () => {
+    const store = new LocalStore({});
+    store.applyProfile({ usePatient: true, useCaregiver: false, recommended: "skip" });
+    store.data.patients.me.meds = [normalizeMed({ id: "a", name: "A", type: "pill", doseAmount: 1, doseUnit: "pills", supplyUnit: "pills", times: ["08:00"], schedule: { kind: "daily" }, stock: 12 })];
+    store.data.patients.me.stockLog = [
+      { id: "s", medId: "a", delta: 10, after: 10, at: "2026-01-01T15:00:00.000Z", reason: "start", by: "patient", byName: "Me", note: "" },
+      { id: "r", medId: "a", delta: 2, after: 12, at: "2026-01-02T15:00:00.000Z", reason: "refill", note: "old", by: "patient", byName: "Me" },
+    ];
+    const cmd = { opId: "op", kind: "edit", medId: "a", entryId: "r", delta: 5, at: "2026-01-02T15:00:00.000Z", note: "new", actor: { name: "Me", uiRole: "patient" }, now: Date.parse("2026-01-03T00:00:00.000Z") };
+    const res = await store.reviseSupply("me", cmd);
+    expect(res.code).toBe("applied");
+    expect(store.data.patients.me.meds[0].stock).toBe(15);
+    const saved = JSON.parse(localStorage.getItem("pillbox.v2"));
+    expect(saved.patients.me.meds[0].stock).toBe(15);
+    expect(saved.patients.me.stockLog.find(e => e.id === "r")).toMatchObject({ delta: 5, after: 15, note: "new", byName: "Me", editedByName: "Me" });
+    expect(saved.patients.me.stockLog.find(e => e.id === "s").after).toBe(10);
+    const again = await store.reviseSupply("me", { ...cmd, delta: 9, note: "nope" });
+    expect(again.code).toBe("replay");
+    expect(store.data.patients.me.meds[0].stock).toBe(15);
   });
 });
 
